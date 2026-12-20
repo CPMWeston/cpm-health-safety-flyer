@@ -122,6 +122,15 @@
     color: #f0eadc;
   }
   .update p b { color: #fff; }
+  .update p a { color: #c9a45c; font-weight: 750; }
+  .credits {
+    width: 100%;
+    margin-top: 5px;
+    text-align: left;
+    color: #8f8674;
+    font-size: 11.5px;
+    letter-spacing: .04em;
+  }
 
   ul.points {
     list-style: none;
@@ -252,23 +261,23 @@
 
     <h1>Stay Warm. <span class="gold">Work Safe.</span></h1>
 
-    <p class="update-label">Sample update — <span>Sun 20 Dec 2026, 6:05 PM</span></p>
+    <p class="update-label">Live update — <span id="updatedAt">loading…</span></p>
 
-    <section class="updates" aria-label="Weather and traffic update">
+    <section class="updates" aria-label="Live weather and traffic update">
       <div class="update">
-        <h2>Weather Advisory</h2>
-        <p>No weather alert issued for Toronto area at check time. Light rain this evening at both workplaces.</p>
+        <h2>Weather Advisory · Live Conditions</h2>
+        <p id="advisory">Loading live conditions…</p>
       </div>
       <div class="update">
         <h2>Temperature &amp; Snow</h2>
-        <p><b>6°C now, feels like 2°C.</b> Tonight low 1°C. Rain, no snow expected tonight; wet roads, watch for ice later.</p>
+        <p id="weather">Loading live weather…</p>
       </div>
       <div class="update">
         <h2>Traffic Near Work</h2>
-        <p><b>Concord:</b> Hwy 400 overnight construction in Vaughan tonight — Major Mackenzie to Bass Pro Mills and Bass Pro Mills to Hwy 7, alternating lanes.<br />
-        <b>Weston Road:</b> expect wet roads tonight, leave early, check Ontario 511.</p>
+        <p id="traffic">Checking Ontario 511…</p>
       </div>
     </section>
+    <p class="credits">Weather: Open-Meteo · Traffic: Ontario 511 · Auto-refreshes every 10 minutes</p>
 
     <ul class="points">
       <li>
@@ -293,5 +302,224 @@
       <span class="sample-note">Sample flyer</span>
     </footer>
   </main>
+<script>
+(function () {
+  "use strict";
+  var PLACES = [
+    { name: "Edilcan Dr", lat: 43.81606, lon: -79.5244 },
+    { name: "Weston Road", lat: 43.76366, lon: -79.54389 }
+  ];
+  var lastGoodWeather = null;
+  var lastFetchAt = 0;
+
+  function el(id) { return document.getElementById(id); }
+  function round(v) { return Math.round(v); }
+  function fmtTime(d) {
+    return new Intl.DateTimeFormat("en-CA", {
+      timeZone: "America/Toronto", weekday: "short", day: "numeric", month: "short",
+      hour: "numeric", minute: "2-digit", hour12: true
+    }).format(d);
+  }
+  function condition(code) {
+    var map = {
+      0: "Clear", 1: "Mainly clear", 2: "Partly cloudy", 3: "Overcast",
+      45: "Fog", 48: "Freezing fog", 51: "Light drizzle", 53: "Drizzle", 55: "Heavy drizzle",
+      56: "Freezing drizzle", 57: "Freezing drizzle", 61: "Light rain", 63: "Rain", 65: "Heavy rain",
+      66: "Freezing rain", 67: "Freezing rain", 71: "Light snow", 73: "Snow", 75: "Heavy snow",
+      77: "Snow grains", 80: "Light showers", 81: "Showers", 82: "Heavy showers",
+      85: "Snow showers", 86: "Heavy snow showers", 95: "Thunderstorm",
+      96: "Thunderstorm with hail", 99: "Thunderstorm with hail"
+    };
+    return map[code] || "Conditions changing";
+  }
+
+  function weatherUrl(p) {
+    return "https://api.open-meteo.com/v1/forecast?latitude=" + p.lat + "&longitude=" + p.lon +
+      "&current=temperature_2m,apparent_temperature,weather_code,wind_speed_10m,wind_gusts_10m,precipitation,snowfall" +
+      "&hourly=temperature_2m,snowfall,precipitation_probability" +
+      "&daily=temperature_2m_max,temperature_2m_min,snowfall_sum,precipitation_probability_max" +
+      "&timezone=America%2FToronto&forecast_days=2";
+  }
+
+  function parseWeather(place, data) {
+    var cur = data.current || {};
+    var hourly = data.hourly || {};
+    var times = hourly.time || [];
+    var start = 0;
+    for (var i = 0; i < times.length; i++) {
+      if (times[i] <= cur.time) start = i;
+    }
+    var snow12 = 0, precipChance = 0, low12 = null;
+    for (var j = start; j < Math.min(start + 12, times.length); j++) {
+      snow12 += (hourly.snowfall && hourly.snowfall[j]) || 0;
+      precipChance = Math.max(precipChance, (hourly.precipitation_probability && hourly.precipitation_probability[j]) || 0);
+      var t = hourly.temperature_2m && hourly.temperature_2m[j];
+      if (typeof t === "number") low12 = low12 === null ? t : Math.min(low12, t);
+    }
+    return {
+      name: place.name,
+      temp: cur.temperature_2m, feels: cur.apparent_temperature, code: cur.weather_code,
+      gusts: cur.wind_gusts_10m || 0, precip: cur.precipitation || 0, snowfall: cur.snowfall || 0,
+      snow12: snow12, precipChance: precipChance,
+      low: low12 !== null ? low12 : (data.daily && data.daily.temperature_2m_min && data.daily.temperature_2m_min[0])
+    };
+  }
+
+  function weatherLine(w, withName) {
+    var snowTxt = w.snow12 >= 0.1
+      ? "Snow next 12h: " + w.snow12.toFixed(1) + " cm."
+      : "No snow expected next 12h.";
+    return (withName ? w.name + ": " : "") +
+      round(w.temp) + "°C now, feels like " + round(w.feels) + "°C, " + condition(w.code).toLowerCase() +
+      ". Low next 12h " + round(w.low) + "°C. " + snowTxt +
+      " Precip. chance " + round(w.precipChance) + "%.";
+  }
+
+  function advisoryFor(list) {
+    var notes = [];
+    var anySnowNow = list.some(function (w) { return w.snowfall > 0 || w.code === 71 || w.code === 73 || w.code === 75 || w.code === 85 || w.code === 86; });
+    var maxSnow12 = Math.max.apply(null, list.map(function (w) { return w.snow12; }));
+    var minFeels = Math.min.apply(null, list.map(function (w) { return w.feels; }));
+    var minTemp = Math.min.apply(null, list.map(function (w) { return w.temp; }));
+    var maxGusts = Math.max.apply(null, list.map(function (w) { return w.gusts; }));
+    var maxPrecip = Math.max.apply(null, list.map(function (w) { return w.precip; }));
+    var freezingRain = list.some(function (w) { return w.code === 56 || w.code === 57 || w.code === 66 || w.code === 67 || w.code === 48; });
+    if (freezingRain) notes.push("Freezing precipitation — surfaces may ice over. Slow down, watch dock edges.");
+    if (anySnowNow) notes.push("Snow falling at the workplaces — expect slippery lots and slower travel.");
+    else if (maxSnow12 >= 2) notes.push("Snow expected: up to " + maxSnow12.toFixed(1) + " cm in the next 12 hours. Plan extra travel time.");
+    else if (maxSnow12 >= 0.1) notes.push("Light snow possible in the next 12 hours — watch for slippery spots.");
+    if (minFeels <= -15) notes.push("Extreme cold: feels like " + round(minFeels) + "°C. Cover skin, take warm-up breaks.");
+    else if (minTemp <= 0) notes.push("At or below freezing (" + round(minTemp) + "°C) — watch for ice on lots, docks and steps.");
+    if (maxGusts >= 50) notes.push("High wind gusts up to " + round(maxGusts) + " km/h — secure loose items, watch trailer doors.");
+    if (maxPrecip >= 2) notes.push("Heavy precipitation now — wet floors and reduced visibility. Slow down.");
+    if (!notes.length) notes.push("No snow, freezing or high-wind concern in live conditions at either workplace. Dress for a feels-like " + round(minFeels) + "°C.");
+    return notes.slice(0, 2).join(" ");
+  }
+
+  function renderWeather(list) {
+    var same = round(list[0].temp) === round(list[1].temp) &&
+      round(list[0].feels) === round(list[1].feels) && list[0].code === list[1].code;
+    var box = el("weather");
+    box.textContent = "";
+    if (same) {
+      var b = document.createElement("b");
+      b.textContent = "Both workplaces: ";
+      box.appendChild(b);
+      box.appendChild(document.createTextNode(weatherLine(list[0], false)));
+    } else {
+      list.forEach(function (w, i) {
+        if (i) box.appendChild(document.createElement("br"));
+        var b = document.createElement("b");
+        b.textContent = w.name + ": ";
+        box.appendChild(b);
+        box.appendChild(document.createTextNode(weatherLine(w, false)));
+      });
+    }
+    el("advisory").textContent = advisoryFor(list);
+  }
+
+  function loadWeather() {
+    return Promise.all(PLACES.map(function (p) {
+      return fetch(weatherUrl(p)).then(function (r) {
+        if (!r.ok) throw new Error("weather " + r.status);
+        return r.json();
+      }).then(function (data) { return parseWeather(p, data); });
+    })).then(function (list) {
+      lastGoodWeather = list;
+      lastFetchAt = Date.now();
+      renderWeather(list);
+      el("updatedAt").textContent = "Updated " + fmtTime(new Date());
+    }).catch(function () {
+      if (lastGoodWeather) {
+        renderWeather(lastGoodWeather);
+        el("updatedAt").textContent = "Weather unavailable — check again · last update " + fmtTime(new Date(lastFetchAt));
+      } else {
+        el("weather").textContent = "Weather unavailable — check again.";
+        el("advisory").textContent = "Live conditions unavailable — check again.";
+        el("updatedAt").textContent = "Weather unavailable — check again";
+      }
+    });
+  }
+
+  function distKm(lat1, lon1, lat2, lon2) {
+    var R = 6371, dLat = (lat2 - lat1) * Math.PI / 180, dLon = (lon2 - lon1) * Math.PI / 180;
+    var a = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+      Math.cos(lat1 * Math.PI / 180) * Math.cos(lat2 * Math.PI / 180) *
+      Math.sin(dLon / 2) * Math.sin(dLon / 2);
+    return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  }
+  function parseDate(v) {
+    if (v === null || v === undefined || v === "") return null;
+    if (typeof v === "number") return new Date(v < 1e12 ? v * 1000 : v);
+    var d = new Date(v);
+    return isNaN(d.getTime()) ? null : d;
+  }
+  function trafficPriority(ev) {
+    var t = String(ev.EventType || ev.eventType || "").toLowerCase();
+    if (t.indexOf("accident") > -1 || t.indexOf("incident") > -1 || t.indexOf("closure") > -1) return 0;
+    if (t.indexOf("roadwork") > -1 || t.indexOf("construction") > -1) return 2;
+    return 1;
+  }
+  function renderTrafficUnavailable() {
+    var box = el("traffic");
+    box.textContent = "Traffic live check unavailable. ";
+    var a = document.createElement("a");
+    a.href = "https://511on.ca";
+    a.textContent = "Check Ontario 511";
+    a.target = "_blank";
+    a.rel = "noopener";
+    box.appendChild(a);
+    box.appendChild(document.createTextNode(" before you travel."));
+  }
+  function loadTraffic() {
+    return fetch("https://511on.ca/api/v2/get/event?format=json&lang=en")
+      .then(function (r) {
+        if (!r.ok) throw new Error("511 " + r.status);
+        return r.json();
+      })
+      .then(function (data) {
+        var events = Array.isArray(data) ? data : (data.events || data.Events || []);
+        var now = new Date();
+        var near = events.filter(function (ev) {
+          var start = parseDate(ev.StartDate), end = parseDate(ev.PlannedEndDate);
+          if (start && start > now) return false;
+          if (end && end < now) return false;
+          var lat = parseFloat(ev.Latitude), lon = parseFloat(ev.Longitude);
+          if (!isNaN(lat) && !isNaN(lon)) {
+            return PLACES.some(function (p) { return distKm(p.lat, p.lon, lat, lon) <= 15; });
+          }
+          var road = String(ev.RoadwayName || "").toUpperCase();
+          return road.indexOf("400") > -1 || road.indexOf("407") > -1 || road.indexOf("401") > -1;
+        });
+        near.sort(function (a, b) { return trafficPriority(a) - trafficPriority(b); });
+        var box = el("traffic");
+        box.textContent = "";
+        if (!near.length) {
+          box.textContent = "No nearby 511 events reported near either workplace.";
+          return;
+        }
+        near.slice(0, 3).forEach(function (ev, i) {
+          if (i) box.appendChild(document.createElement("br"));
+          var road = String(ev.RoadwayName || "Road").trim();
+          var dir = String(ev.DirectionOfTravel || ev.Direction || "").trim();
+          var desc = String(ev.Description || ev.description || ev.EventType || "").replace(/\s+/g, " ").trim();
+          if (desc.length > 95) desc = desc.slice(0, 92).trim() + "…";
+          var b = document.createElement("b");
+          b.textContent = road + (dir ? " " + dir : "") + ": ";
+          box.appendChild(b);
+          box.appendChild(document.createTextNode(desc));
+        });
+      })
+      .catch(renderTrafficUnavailable);
+  }
+
+  function refresh() { loadWeather(); loadTraffic(); }
+  refresh();
+  setInterval(refresh, 10 * 60 * 1000);
+  document.addEventListener("visibilitychange", function () {
+    if (!document.hidden && Date.now() - lastFetchAt > 10 * 60 * 1000) refresh();
+  });
+})();
+</script>
 </body>
 </html>
